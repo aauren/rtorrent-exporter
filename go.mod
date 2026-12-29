@@ -1,6 +1,6 @@
 module github.com/aauren/rtorrent-exporter
 
-go 1.27.1
+go 1.27.5
 
 require (
 	github.com/aauren/rtorrent v0.8.0

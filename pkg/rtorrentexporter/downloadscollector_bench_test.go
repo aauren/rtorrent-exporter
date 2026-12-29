@@ -210,11 +210,21 @@ func TestDownloadsCollector_Collect_countsByView(t *testing.T) {
 		unsupported  []string
 		wantRequests map[string]int
 	}{
-		{name: "every method supported", wantRequests: map[string]int{methodViewSize: 9}},
+		{name: "every method supported", wantRequests: map[string]int{methodMulticall: 1}},
+		{
+			name:         "batching not supported",
+			unsupported:  []string{methodMulticall},
+			wantRequests: map[string]int{methodMulticall: 1, methodViewSize: 9},
+		},
+		{
+			name:         "view sizes not supported",
+			unsupported:  []string{methodViewSize},
+			wantRequests: map[string]int{methodMulticall: 1, methodViewSize: 1, methodList: 9},
+		},
 		{
 			name:         "only lists supported",
 			unsupported:  []string{methodViewSize, methodMulticall},
-			wantRequests: map[string]int{methodViewSize: 1, methodList: 9},
+			wantRequests: map[string]int{methodMulticall: 1, methodViewSize: 1, methodList: 9},
 		},
 	}
 
@@ -238,6 +248,14 @@ func TestDownloadsCollector_Collect_countsByView(t *testing.T) {
 			assert.Equal(t, tt.wantRequests, f.requestsByMethod())
 		})
 	}
+}
+
+func TestDownloadsCollector_Collect_requestsWithDetails(t *testing.T) {
+	t.Parallel()
+	f, ds := newFixtureSource(t, 1)
+	gatheredCounts(t, NewDownloadsCollector(ds, CollectorOpts{DownloadDetails: true}))
+
+	assert.Equal(t, map[string]int{methodMulticall: 1, "d.multicall2": 1}, f.requestsByMethod())
 }
 
 func BenchmarkDownloadsCollector_Collect(b *testing.B) {

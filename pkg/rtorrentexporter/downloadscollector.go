@@ -14,14 +14,16 @@ import (
 )
 
 var (
-	_ DownloadsSource = &rtorrent.DownloadService{}
-	_ viewSizer       = &rtorrent.DownloadService{}
+	_ DownloadsSource  = &rtorrent.DownloadService{}
+	_ viewSizer        = &rtorrent.DownloadService{}
+	_ batchedViewSizer = &rtorrent.DownloadService{}
 )
 
-// A DownloadsSource is a type which can retrieve downloads information from
-// rTorrent.  It is implemented by *rtorrent.DownloadService. A source that also
-// has ViewSize(view string) (int, error) gets its downloads counted that way
-// instead of from the lists.
+// A DownloadsSource retrieves downloads information from rTorrent. *rtorrent.DownloadService
+// implements it. A source may also have ViewSizes(views ...string) ([]int, error), which returns
+// one size per view in the order given, and ViewSize(view string) (int, error). We try ViewSizes
+// first, then ViewSize, because they're cheaper than counting the lists, which we fall back to
+// when rTorrent doesn't support those or refuses them.
 type DownloadsSource interface {
 	All() ([]string, error)
 	Started() ([]string, error)
@@ -44,6 +46,11 @@ type DownloadsSource interface {
 // viewSizer is an optional method that a DownloadsSource may also have
 type viewSizer interface {
 	ViewSize(view string) (int, error)
+}
+
+// batchedViewSizer is an optional method that gets the size of every view in one request
+type batchedViewSizer interface {
+	ViewSizes(views ...string) ([]int, error)
 }
 
 // A DownloadsCollector is a Prometheus collector for metrics regarding rTorrent
@@ -87,6 +94,9 @@ type DownloadsCollector struct {
 
 	// DownloadsSource is the source from which we get the downloads, this is typically provided by a facade or the rtorrent library
 	ds DownloadsSource
+
+	// batchUnavailable is set once rTorrent turns down the batched view sizes, so that later scrapes don't waste a request on them
+	batchUnavailable atomic.Bool
 
 	// viewSizeUnavailable is set once rTorrent turns down view.size, so that later scrapes don't waste a request on it
 	viewSizeUnavailable atomic.Bool
@@ -404,18 +414,51 @@ func (c *DownloadsCollector) collectDownloadCounts(ch chan<- prometheus.Metric) 
 }
 
 // countDownloads returns one count per view, using the cheapest way that rTorrent allows. On an error, it also returns the desc of
-// the view that failed.
+// the view that failed, or Downloads if it was the whole batch.
 func (c *DownloadsCollector) countDownloads(views []downloadView) ([]int, *prometheus.Desc, error) {
+	if bs, ok := c.ds.(batchedViewSizer); ok && !c.batchUnavailable.Load() {
+		counts, err := countFromBatch(bs, views)
+		if err == nil {
+			return counts, nil, nil
+		}
+		if !isMethodUnavailable(err) {
+			return nil, c.Downloads, err
+		}
+		c.giveUpOnBatch(err)
+	}
+
 	if vs, ok := c.ds.(viewSizer); ok && !c.viewSizeUnavailable.Load() {
 		counts, desc, err := countFromViewSizes(vs, views)
-		// Anything else may well be temporary, so we surface it rather than giving up on view.size
-		if !errors.Is(err, rtorrent.ErrUnsupportedMethod) && !errors.Is(err, rtorrent.ErrMethodRefused) {
+		if !isMethodUnavailable(err) {
 			return counts, desc, err
 		}
 		c.giveUpOnViewSize(err)
 	}
 
 	return countFromLists(views)
+}
+
+// isMethodUnavailable tells us whether to give up on a method. Any other error may well be temporary, so we surface those instead.
+func isMethodUnavailable(err error) bool {
+	return errors.Is(err, rtorrent.ErrUnsupportedMethod) || errors.Is(err, rtorrent.ErrMethodRefused)
+}
+
+// countFromBatch asks rTorrent for the sizes of all the views at once
+func countFromBatch(bs batchedViewSizer, views []downloadView) ([]int, error) {
+	names := make([]string, len(views))
+	for i, v := range views {
+		names[i] = v.name
+	}
+
+	counts, err := bs.ViewSizes(names...)
+	if err != nil {
+		return nil, err
+	}
+	// Sizes are matched to their views by position, so the wrong number of them would panic or misattribute counts
+	if len(counts) != len(views) {
+		return nil, fmt.Errorf("expected %d view sizes but got %d", len(views), len(counts))
+	}
+	return counts, nil
 }
 
 // countFromViewSizes asks rTorrent for the size of each view
@@ -442,6 +485,15 @@ func countFromLists(views []downloadView) ([]int, *prometheus.Desc, error) {
 		counts[i] = len(entries)
 	}
 	return counts, nil, nil
+}
+
+// giveUpOnBatch makes later scrapes skip the batch. It only logs at -v=1 because single sizes are still cheap, and if those don't
+// work either then giveUpOnViewSize tells the user.
+func (c *DownloadsCollector) giveUpOnBatch(err error) {
+	// Concurrent scrapes can all get here, but only the first one should log
+	if c.batchUnavailable.CompareAndSwap(false, true) {
+		klog.V(1).Infof("Couldn't get the view sizes in one request, so we won't batch them anymore. The error was: %v", err)
+	}
 }
 
 // giveUpOnViewSize makes later scrapes count from the lists, and tells the user why

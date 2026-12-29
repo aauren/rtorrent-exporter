@@ -288,16 +288,7 @@ func mockCountsSource() *MockDownloadsSource {
 
 func gatheredNames(t *testing.T, c prometheus.Collector) []string {
 	t.Helper()
-	reg := prometheus.NewPedanticRegistry()
-	require.NoError(t, reg.Register(c))
-	mfs, err := reg.Gather()
-	require.NoError(t, err)
-
-	names := make([]string, 0, len(mfs))
-	for _, mf := range mfs {
-		names = append(names, mf.GetName())
-	}
-	return names
+	return slices.Collect(maps.Keys(gatheredCounts(t, c)))
 }
 
 func TestDownloadsCollector_Collect(t *testing.T) {
@@ -336,6 +327,12 @@ func gatheredCounts(t *testing.T, c prometheus.Collector) map[string]float64 {
 	return counts
 }
 
+func assertAllCounts(t *testing.T, c prometheus.Collector, want float64, msgAndArgs ...any) {
+	t.Helper()
+	counts := slices.Collect(maps.Values(gatheredCounts(t, c)))
+	assert.Equal(t, slices.Repeat([]float64{want}, 9), counts, msgAndArgs...)
+}
+
 // viewSizeSource is separate from MockDownloadsSource so that we still cover sources that only have the lists
 type viewSizeSource struct {
 	*MockDownloadsSource
@@ -344,6 +341,16 @@ type viewSizeSource struct {
 func (s viewSizeSource) ViewSize(view string) (int, error) {
 	args := s.Called(view)
 	return args.Int(0), args.Error(1)
+}
+
+// viewSizesSource can also batch, like the real library does
+type viewSizesSource struct {
+	viewSizeSource
+}
+
+func (s viewSizesSource) ViewSizes(views ...string) ([]int, error) {
+	args := s.Called(views)
+	return args.Get(0).([]int), args.Error(1)
 }
 
 // captureLogs swaps klog's global output, so tests that use it can't be parallel
@@ -361,12 +368,15 @@ func TestDownloadsCollector_Collect_viewSizeFallback(t *testing.T) {
 		name      string
 		view      any
 		err       error
+		batch     bool
 		wantCalls int
 	}{
-		{"missing on the first view", mock.Anything, rtorrent.ErrUnsupportedMethod, 1},
-		{"missing on a later view", "hashing", rtorrent.ErrUnsupportedMethod, 6},
-		{"refused on the first view", mock.Anything, rtorrent.ErrMethodRefused, 1},
-		{"refused on a later view", "leeching", rtorrent.ErrMethodRefused, 8},
+		{"missing on the first view", mock.Anything, rtorrent.ErrUnsupportedMethod, false, 1},
+		{"missing on a later view", "hashing", rtorrent.ErrUnsupportedMethod, false, 6},
+		{"missing after the batch was too", mock.Anything, rtorrent.ErrUnsupportedMethod, true, 1},
+		{"refused on the first view", mock.Anything, rtorrent.ErrMethodRefused, false, 1},
+		{"refused on a later view", "leeching", rtorrent.ErrMethodRefused, false, 8},
+		{"refused after the batch was too", mock.Anything, rtorrent.ErrMethodRefused, true, 1},
 	}
 
 	for _, tt := range tests {
@@ -377,13 +387,20 @@ func TestDownloadsCollector_Collect_viewSizeFallback(t *testing.T) {
 			ds.On("ViewSize", tt.view).Return(0, fmt.Errorf("%w: fault", tt.err)).Once()
 			ds.On("ViewSize", mock.Anything).Return(99, nil)
 			collector := NewDownloadsCollector(ds, CollectorOpts{})
+			if tt.batch {
+				ds.On("ViewSizes", mock.Anything).Return([]int(nil), fmt.Errorf("%w: fault", tt.err)).Once()
+				ds.On("ViewSizes", mock.Anything).Return(slices.Repeat([]int{50}, 9), nil)
+				collector = NewDownloadsCollector(viewSizesSource{ds}, CollectorOpts{})
+			}
 
 			for _, scrape := range []string{"first scrape", "later scrape"} {
-				counts := slices.Collect(maps.Values(gatheredCounts(t, collector)))
-				assert.Equal(t, slices.Repeat([]float64{1}, 9), counts, scrape)
+				assertAllCounts(t, collector, 1, scrape)
 			}
 			// Both scrapes together, so this stops at the failure and never asks again
 			ds.AssertNumberOfCalls(t, "ViewSize", tt.wantCalls)
+			if tt.batch {
+				ds.AssertNumberOfCalls(t, "ViewSizes", 1)
+			}
 
 			lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
 			require.Len(t, lines, 1)
@@ -400,27 +417,64 @@ func TestDownloadsCollector_Collect_viewSizeFallback(t *testing.T) {
 	}
 }
 
+func TestDownloadsCollector_Collect_viewSizesFallback(t *testing.T) {
+	for _, batchErr := range []error{rtorrent.ErrUnsupportedMethod, rtorrent.ErrMethodRefused} {
+		for verbosity, wantLogged := range map[string]int{"0": 0, "1": 1} {
+			t.Run(fmt.Sprintf("%v at v=%s", batchErr, verbosity), func(t *testing.T) {
+				logs := captureLogs(t)
+				var level klog.Level
+				require.NoError(t, level.Set(verbosity))
+				ds := viewSizesSource{viewSizeSource{mockCountsSource()}}
+				ds.On("ViewSizes", mock.Anything).Return([]int(nil), fmt.Errorf("%w: batch fault", batchErr)).Once()
+				ds.On("ViewSizes", mock.Anything).Return(slices.Repeat([]int{50}, 9), nil)
+				ds.On("ViewSize", mock.Anything).Return(99, nil)
+				collector := NewDownloadsCollector(ds, CollectorOpts{})
+
+				for _, scrape := range []string{"first scrape", "later scrape"} {
+					assertAllCounts(t, collector, 99, scrape)
+				}
+				ds.AssertNumberOfCalls(t, "ViewSizes", 1)
+				assert.Equal(t, wantLogged, strings.Count(logs.String(), "batch fault"), "logs: %s", logs)
+				if verbosity == "0" {
+					assert.Empty(t, logs.String())
+				}
+			})
+		}
+	}
+}
+
 func TestDownloadsCollector_Collect_viewSizeFallback_concurrent(t *testing.T) {
 	const scrapes = 8
-	logs := captureLogs(t)
-	ds := viewSizeSource{mockCountsSource()}
-	// The delay lets every scrape get refused before any of them has fallen back
-	ds.On("ViewSize", mock.Anything).After(10*time.Millisecond).Return(0, rtorrent.ErrMethodRefused)
-	collector := NewDownloadsCollector(ds, CollectorOpts{})
+	single := viewSizeSource{mockCountsSource()}
+	batch := viewSizesSource{viewSizeSource{mockCountsSource()}}
+	// The delays let every scrape get refused before any of them has fallen back
+	single.On("ViewSize", mock.Anything).After(10*time.Millisecond).Return(0, rtorrent.ErrMethodRefused)
+	batch.On("ViewSize", mock.Anything).After(10*time.Millisecond).Return(0, rtorrent.ErrMethodRefused)
+	batch.On("ViewSizes", mock.Anything).After(10*time.Millisecond).Return([]int(nil), rtorrent.ErrMethodRefused)
 
-	var wg sync.WaitGroup
-	for range scrapes {
-		wg.Go(func() {
-			// Nine counts and the scrape duration
-			ch := make(chan prometheus.Metric, 20)
-			_, err := collector.collect(ch)
-			assert.Len(t, ch, 10)
-			assert.NoError(t, err)
+	for name, ds := range map[string]DownloadsSource{"single sizes": single, "batch": batch} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			collector := NewDownloadsCollector(ds, CollectorOpts{})
+
+			var wg sync.WaitGroup
+			for range scrapes {
+				wg.Go(func() {
+					// Nine counts and the scrape duration
+					ch := make(chan prometheus.Metric, 20)
+					_, err := collector.collect(ch)
+					assert.Len(t, ch, 10)
+					assert.NoError(t, err)
+				})
+			}
+			wg.Wait()
+
+			assert.Equal(t, 1, strings.Count(logs.String(), "\n"), "should log once: %s", logs)
+			if name == "batch" {
+				batch.AssertCalled(t, "ViewSizes", mock.Anything)
+			}
 		})
 	}
-	wg.Wait()
-
-	assert.Equal(t, 1, strings.Count(logs.String(), "\n"), "should log once: %s", logs)
 }
 
 func TestDownloadsCollector_Collect_viewSizeError(t *testing.T) {
@@ -453,8 +507,50 @@ func TestDownloadsCollector_Collect_viewSizeError(t *testing.T) {
 			ds.AssertNotCalled(t, "All")
 
 			// Only the failure was temporary, so we shouldn't have given up on view.size
-			counts := slices.Collect(maps.Values(gatheredCounts(t, collector)))
-			assert.Equal(t, slices.Repeat([]float64{99}, 9), counts)
+			assertAllCounts(t, collector, 99)
+		})
+	}
+}
+
+func TestDownloadsCollector_Collect_viewSizesError(t *testing.T) {
+	t.Parallel()
+	_, fixture := newFixtureSource(t, 1)
+	_, errFault := fixture.ViewSizes("no-such-view")
+	require.Error(t, errFault)
+	tests := []struct {
+		name  string
+		sizes []int
+		err   error
+	}{
+		{"timeout", nil, os.ErrDeadlineExceeded},
+		{"fault -500", nil, errFault},
+		{"malformed reply", nil, rtorrent.ErrBadData},
+		{"too few sizes", slices.Repeat([]int{50}, 8), nil},
+		{"too many sizes", slices.Repeat([]int{50}, 10), nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ds := viewSizesSource{viewSizeSource{mockCountsSource()}}
+			ds.On("ViewSizes", mock.Anything).Return(tt.sizes, tt.err).Once()
+			ds.On("ViewSizes", mock.Anything).Return(slices.Repeat([]int{50}, 9), nil)
+			ds.On("ViewSize", mock.Anything).Return(99, nil)
+			collector := NewDownloadsCollector(ds, CollectorOpts{})
+
+			ch := make(chan prometheus.Metric, 20)
+			desc, err := collector.collect(ch)
+			require.Error(t, err)
+			if tt.err != nil {
+				require.ErrorIs(t, err, tt.err)
+			}
+			assert.Equal(t, collector.Downloads, desc)
+			assert.Empty(t, ch)
+
+			// The failure was temporary, so the next scrape should batch again
+			assertAllCounts(t, collector, 50)
+			ds.AssertNotCalled(t, "ViewSize", mock.Anything)
+			ds.AssertNotCalled(t, "All")
 		})
 	}
 }

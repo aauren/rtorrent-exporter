@@ -36,10 +36,16 @@ type rtorrentFixture struct {
 	torrents    int
 	unsupported []string
 	mu          sync.Mutex
-	replies     map[string]string
+	replies     map[string]*fixtureReply
 
 	requests      atomic.Int64
 	responseBytes atomic.Int64
+}
+
+type fixtureReply struct {
+	method string
+	xml    string
+	served int
 }
 
 type xmlrpcValue struct {
@@ -53,7 +59,7 @@ type xmlrpcValue struct {
 
 func newFixtureSource(tb testing.TB, torrents int, unsupported ...string) (*rtorrentFixture, *rtorrent.DownloadService) {
 	tb.Helper()
-	f := &rtorrentFixture{torrents: torrents, unsupported: unsupported, replies: map[string]string{}}
+	f := &rtorrentFixture{torrents: torrents, unsupported: unsupported, replies: map[string]*fixtureReply{}}
 	srv := httptest.NewServer(f)
 	tb.Cleanup(srv.Close)
 	client, err := rtorrent.New(srv.URL, srv.Client().Transport)
@@ -83,19 +89,30 @@ func (f *rtorrentFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		value, isFault := f.call(req.Method, req.Params)
 		if isFault {
-			reply = "<fault><value>" + value + "</value></fault>"
+			value = "<fault><value>" + value + "</value></fault>"
 		} else {
-			reply = "<params><param><value>" + value + "</value></param></params>"
+			value = "<params><param><value>" + value + "</value></param></params>"
 		}
-		reply = `<?xml version="1.0"?><methodResponse>` + reply + "</methodResponse>"
+		reply = &fixtureReply{method: req.Method, xml: `<?xml version="1.0"?><methodResponse>` + value + "</methodResponse>"}
 		f.replies[string(body)] = reply
 	}
 
+	reply.served++
 	f.requests.Add(1)
-	f.responseBytes.Add(int64(len(reply)))
+	f.responseBytes.Add(int64(len(reply.xml)))
 	w.Header().Set("Content-Type", "text/xml")
-	w.Header().Set("Content-Length", strconv.Itoa(len(reply)))
-	_, _ = io.WriteString(w, reply)
+	w.Header().Set("Content-Length", strconv.Itoa(len(reply.xml)))
+	_, _ = io.WriteString(w, reply.xml)
+}
+
+func (f *rtorrentFixture) requestsByMethod() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	byMethod := map[string]int{}
+	for _, reply := range f.replies {
+		byMethod[reply.method] += reply.served
+	}
+	return byMethod
 }
 
 func (f *rtorrentFixture) call(method string, params []xmlrpcValue) (string, bool) {
@@ -189,27 +206,23 @@ func fixtureDetail(cmd string, i int) string {
 func TestDownloadsCollector_Collect_countsByView(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name        string
-		unsupported []string
+		name         string
+		unsupported  []string
+		wantRequests map[string]int
 	}{
-		{name: "every method supported"},
-		{name: "only lists supported", unsupported: []string{methodViewSize, methodMulticall}},
+		{name: "every method supported", wantRequests: map[string]int{methodViewSize: 9}},
+		{
+			name:         "only lists supported",
+			unsupported:  []string{methodViewSize, methodMulticall},
+			wantRequests: map[string]int{methodViewSize: 1, methodList: 9},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			_, ds := newFixtureSource(t, 100, tt.unsupported...)
-			reg := prometheus.NewPedanticRegistry()
-			require.NoError(t, reg.Register(NewDownloadsCollector(ds, CollectorOpts{})))
-			mfs, err := reg.Gather()
-			require.NoError(t, err)
-
-			got := map[string]float64{}
-			for _, mf := range mfs {
-				got[mf.GetName()] = mf.GetMetric()[0].GetGauge().GetValue()
-			}
-			delete(got, "rtorrent_downloads_scrape_duration_seconds")
+			f, ds := newFixtureSource(t, 100, tt.unsupported...)
+			got := gatheredCounts(t, NewDownloadsCollector(ds, CollectorOpts{}))
 
 			assert.Equal(t, map[string]float64{
 				"rtorrent_downloads":            100,
@@ -222,6 +235,7 @@ func TestDownloadsCollector_Collect_countsByView(t *testing.T) {
 				"rtorrent_downloads_leeching":   3,
 				"rtorrent_downloads_active":     97,
 			}, got)
+			assert.Equal(t, tt.wantRequests, f.requestsByMethod())
 		})
 	}
 }

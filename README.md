@@ -196,6 +196,32 @@ Troubleshooting
 If something isn't working for you correctly, you can increase the verbosity of the messages output by `rtorrent-exporter` by specifying
 `-v 1` or `-v 2` as input arguments to the application. Increasing the number passed to the `-v` parameter will output more verbose logs.
 
+If the log says that rTorrent refused `view.size`, or that it isn't available, then the exporter is counting your downloads from the full
+lists instead. The counts are still right, they're only slower to get. A refusal usually means that `rtorrent.addr` goes through ruTorrent,
+which marks its connections as untrusted, and rTorrent v0.16.9 or later won't run `view.size` on those. rTorrent v0.16.10 and v0.16.11 can
+also refuse a connection by mistake, which upgrading to v0.16.12 or later fixes.
+
+To avoid going through ruTorrent, give the exporter its own location that passes straight to rTorrent's SCGI socket. **Anyone who can reach
+that location can run commands as rTorrent's user**, so be sure to require both the exporter's address and a login, something like the
+following for nginx:
+
+```nginx
+location = /<exporter-path> {
+    satisfy all; # Require both the address and the login
+    allow <exporter-address>; # As nginx sees it, which can differ with Docker or another proxy
+    deny all;
+    auth_basic "rTorrent";
+    auth_basic_user_file <path-to-htpasswd-file>;
+
+    include scgi_params;
+    scgi_pass unix:<path-to-rtorrent-socket>;
+}
+```
+
+Then set `rtorrent.addr` to `https://<your-server>/<exporter-path>`, and `rtorrent.username` and `rtorrent.password` to that login. Restart
+the exporter after this or after upgrading rTorrent, because it remembers what rTorrent turned down until then. Running with `-v 1` also
+shows when the sizes couldn't be batched into one request.
+
 Docker
 ------
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/aauren/rtorrent-exporter/pkg/rtorrentexporter/tracker"
@@ -12,10 +13,15 @@ import (
 	klog "k8s.io/klog/v2"
 )
 
-var _ DownloadsSource = &rtorrent.DownloadService{}
+var (
+	_ DownloadsSource = &rtorrent.DownloadService{}
+	_ viewSizer       = &rtorrent.DownloadService{}
+)
 
 // A DownloadsSource is a type which can retrieve downloads information from
-// rTorrent.  It is implemented by *rtorrent.DownloadService.
+// rTorrent.  It is implemented by *rtorrent.DownloadService. A source that also
+// has ViewSize(view string) (int, error) gets its downloads counted that way
+// instead of from the lists.
 type DownloadsSource interface {
 	All() ([]string, error)
 	Started() ([]string, error)
@@ -33,6 +39,11 @@ type DownloadsSource interface {
 	DownloadTotal(infoHash string) (int, error)
 	UploadRate(infoHash string) (int, error)
 	UploadTotal(infoHash string) (int, error)
+}
+
+// viewSizer is an optional method that a DownloadsSource may also have
+type viewSizer interface {
+	ViewSize(view string) (int, error)
 }
 
 // A DownloadsCollector is a Prometheus collector for metrics regarding rTorrent
@@ -77,6 +88,9 @@ type DownloadsCollector struct {
 	// DownloadsSource is the source from which we get the downloads, this is typically provided by a facade or the rtorrent library
 	ds DownloadsSource
 
+	// viewSizeUnavailable is set once rTorrent turns down view.size, so that later scrapes don't waste a request on it
+	viewSizeUnavailable atomic.Bool
+
 	// CollectorOpts are the options that the collector was created with
 	collectOpts *CollectorOpts
 }
@@ -97,6 +111,19 @@ const (
 	cmdUpRate    = "d.up.rate="
 	cmdUpTotal   = "d.up.total="
 	cmdMessage   = "d.message="
+)
+
+// The names of the rTorrent views that we count downloads in
+const (
+	viewDefault    = "default"
+	viewStarted    = "started"
+	viewStopped    = "stopped"
+	viewComplete   = "complete"
+	viewIncomplete = "incomplete"
+	viewHashing    = "hashing"
+	viewSeeding    = "seeding"
+	viewLeeching   = "leeching"
+	viewActive     = "active"
 )
 
 var (
@@ -341,40 +368,99 @@ func (c *DownloadsCollector) collectTrackerCacheStats(ch chan<- prometheus.Metri
 	ch <- prometheus.MustNewConstMetric(c.TrackerCacheErrorEntries, prometheus.GaugeValue, float64(stats.CacheErrorSize))
 }
 
+// downloadView ties an rTorrent view to the metric that reports how many downloads are in it
+type downloadView struct {
+	desc *prometheus.Desc
+	name string
+	list func() ([]string, error)
+}
+
 // collectDownloadCounts collects metrics which track number of downloads in various possible states.
 func (c *DownloadsCollector) collectDownloadCounts(ch chan<- prometheus.Metric) (*prometheus.Desc, error) {
-	// Every one of these is a separate rTorrent view whose only interesting property is how many entries came back
-	views := []struct {
-		desc  *prometheus.Desc
-		fetch func() ([]string, error)
-	}{
-		{c.Downloads, c.ds.All},
-		{c.DownloadsStarted, c.ds.Started},
-		{c.DownloadsStopped, c.ds.Stopped},
-		{c.DownloadsComplete, c.ds.Complete},
-		{c.DownloadsIncomplete, c.ds.Incomplete},
-		{c.DownloadsHashing, c.ds.Hashing},
-		{c.DownloadsSeeding, c.ds.Seeding},
-		{c.DownloadsLeeching, c.ds.Leeching},
-		{c.DownloadsActive, c.ds.Active},
+	views := []downloadView{
+		{c.Downloads, viewDefault, c.ds.All},
+		{c.DownloadsStarted, viewStarted, c.ds.Started},
+		{c.DownloadsStopped, viewStopped, c.ds.Stopped},
+		{c.DownloadsComplete, viewComplete, c.ds.Complete},
+		{c.DownloadsIncomplete, viewIncomplete, c.ds.Incomplete},
+		{c.DownloadsHashing, viewHashing, c.ds.Hashing},
+		{c.DownloadsSeeding, viewSeeding, c.ds.Seeding},
+		{c.DownloadsLeeching, viewLeeching, c.ds.Leeching},
+		{c.DownloadsActive, viewActive, c.ds.Active},
 	}
 
 	// We gather every count before emitting any of them so that a failure part way through doesn't leave the scrape holding a
 	// half-populated set
-	counts := make([]float64, len(views))
-	for i, v := range views {
-		entries, err := v.fetch()
-		if err != nil {
-			return v.desc, err
-		}
-		counts[i] = float64(len(entries))
+	counts, desc, err := c.countDownloads(views)
+	if err != nil {
+		return desc, err
 	}
 
 	for i, v := range views {
-		ch <- prometheus.MustNewConstMetric(v.desc, prometheus.GaugeValue, counts[i])
+		ch <- prometheus.MustNewConstMetric(v.desc, prometheus.GaugeValue, float64(counts[i]))
 	}
 
 	return nil, nil
+}
+
+// countDownloads returns one count per view, using the cheapest way that rTorrent allows. On an error, it also returns the desc of
+// the view that failed.
+func (c *DownloadsCollector) countDownloads(views []downloadView) ([]int, *prometheus.Desc, error) {
+	if vs, ok := c.ds.(viewSizer); ok && !c.viewSizeUnavailable.Load() {
+		counts, desc, err := countFromViewSizes(vs, views)
+		// Anything else may well be temporary, so we surface it rather than giving up on view.size
+		if !errors.Is(err, rtorrent.ErrUnsupportedMethod) && !errors.Is(err, rtorrent.ErrMethodRefused) {
+			return counts, desc, err
+		}
+		c.giveUpOnViewSize(err)
+	}
+
+	return countFromLists(views)
+}
+
+// countFromViewSizes asks rTorrent for the size of each view
+func countFromViewSizes(vs viewSizer, views []downloadView) ([]int, *prometheus.Desc, error) {
+	counts := make([]int, len(views))
+	for i, v := range views {
+		size, err := vs.ViewSize(v.name)
+		if err != nil {
+			return nil, v.desc, err
+		}
+		counts[i] = size
+	}
+	return counts, nil, nil
+}
+
+// countFromLists fetches the hashes of every download in each view just to count them
+func countFromLists(views []downloadView) ([]int, *prometheus.Desc, error) {
+	counts := make([]int, len(views))
+	for i, v := range views {
+		entries, err := v.list()
+		if err != nil {
+			return nil, v.desc, err
+		}
+		counts[i] = len(entries)
+	}
+	return counts, nil, nil
+}
+
+// giveUpOnViewSize makes later scrapes count from the lists, and tells the user why
+func (c *DownloadsCollector) giveUpOnViewSize(err error) {
+	// Concurrent scrapes can all get here, but only the first one should log
+	if !c.viewSizeUnavailable.CompareAndSwap(false, true) {
+		return
+	}
+
+	if errors.Is(err, rtorrent.ErrMethodRefused) {
+		klog.Infof("rTorrent refused view.size on this connection, so we're counting downloads from the full lists, which is slower. "+
+			"This usually means that the address goes through ruTorrent. To avoid it, point the exporter at a web server location that "+
+			"passes straight to rTorrent's SCGI socket, and restrict who can reach that location because it allows running commands as "+
+			"rTorrent's user. rTorrent v0.16.10 and v0.16.11 can also refuse a connection by mistake, which upgrading rTorrent fixes. "+
+			"Restart the exporter after either change. The error was: %v", err)
+		return
+	}
+	klog.Infof("view.size isn't available from this rTorrent, so we're counting downloads from the full lists until the exporter "+
+		"restarts. If you upgrade rTorrent, restart the exporter afterwards. The error was: %v", err)
 }
 
 // collectDownloadDetails collects information about active downloads, which are uploading and/or downloading data.

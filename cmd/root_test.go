@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -186,6 +189,74 @@ func TestValidateConfig(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+		})
+	}
+}
+
+const intReply = `<?xml version="1.0"?><methodResponse><params><param><value><i8>1</i8></value></param></params></methodResponse>`
+
+// newStallingServer sends its headers right away and then holds back the body for delay, reporting each request on the returned channel
+func newStallingServer(t *testing.T, delay time.Duration) (string, <-chan struct{}) {
+	t.Helper()
+	started := make(chan struct{}, 10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		started <- struct{}{}
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, intReply)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, started
+}
+
+func TestNewRtorrentClientTimeout(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		timeout time.Duration
+		delay   time.Duration
+		calls   int
+		wantErr bool
+	}{
+		{name: "complete response", timeout: 5 * time.Second, calls: 1},
+		{name: "stalled body", timeout: 100 * time.Millisecond, delay: time.Minute, calls: 1, wantErr: true},
+		{name: "queued behind stalled bodies", timeout: 300 * time.Millisecond, delay: time.Minute, calls: 6, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := validTestConfig()
+			cfg.Rtorrent.Addr, _ = newStallingServer(t, tt.delay)
+			cfg.Rtorrent.Timeout = tt.timeout
+			c, err := newRtorrentClient(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = c.Close() })
+
+			start := time.Now()
+			results := make(chan error, tt.calls)
+			for range tt.calls {
+				go func() {
+					_, err := c.DownloadRate()
+					results <- err
+				}()
+			}
+			for range tt.calls {
+				err := <-results
+				if tt.wantErr {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					continue
+				}
+				require.NoError(t, err)
+			}
+			// Calls that each got their own timeout one after another would take several times as long
+			assert.Less(t, time.Since(start), 3*tt.timeout)
 		})
 	}
 }

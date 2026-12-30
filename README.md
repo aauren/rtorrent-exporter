@@ -55,7 +55,7 @@ Flags:
       --rtorrent.downloads.collect.messages                 [optional] collect messages for each torrent (greatly increases metric cardinality) (default true)
       --rtorrent.insecure                                   [optional] allow using XML-RPC with a non-CA signed certificat (defaults: false)
       --rtorrent.password string                            [optional] password used for HTTP Basic authentication with rTorrent XML-RPC server
-      --rtorrent.timeout duration                           [optional] duration of how long to wait before timing out rtorrent request (default 10s)
+      --rtorrent.timeout duration                           [optional] duration of how long to wait before timing out rtorrent request, including time queued behind other requests (default 10s)
       --rtorrent.trackers.cache.max-age duration            [optional] maximum age of a cached tracker before it is considered stale (default 1h0m0s)
       --rtorrent.trackers.cache.max-parallel-requests int   [optional] maximum number of parallel requests that will be made to rtorrent at a time for fetching tracker information (default 5)
       --rtorrent.trackers.cache.min-age duration            [optional] minimum age of a cached tracker before it is considered for refresh (default 10m0s)
@@ -146,6 +146,9 @@ telemetry:
     # password: bar
 useviper: true
 ```
+
+`rtorrent.timeout` covers each call to rTorrent from start to finish, including reading the reply and any time spent queued behind other
+calls. If you set it very low, calls can time out while they're still waiting their turn, even though rTorrent itself is healthy.
 
 Environment Variables
 ---------------------

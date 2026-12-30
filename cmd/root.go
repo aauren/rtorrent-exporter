@@ -104,7 +104,7 @@ func init() {
 		"[optional] allow using XML-RPC with a non-CA signed certificate (default: false)")
 	_ = viper.BindPFlag("rtorrent.insecure", rootCmd.Flags().Lookup("rtorrent.insecure"))
 	rootCmd.Flags().DurationVar(&rootConfig.Rtorrent.Timeout, "rtorrent.timeout", 10*time.Second,
-		"[optional] duration of how long to wait before timing out rtorrent request")
+		"[optional] duration of how long to wait before timing out rtorrent request, including time queued behind other requests")
 	_ = viper.BindPFlag("rtorrent.timeout", rootCmd.Flags().Lookup("rtorrent.timeout"))
 
 	// Setup rTorrent exporter collection flags
@@ -204,18 +204,9 @@ func RunRoot(cmd *cobra.Command, args []string) error {
 	defer primaryWG.Wait()
 	defer masterCancel()
 
-	// Setup HTTP Client for rtorrent XMLRPC interaction over HTTP
-	hcOpts := &http.ClientOpts{
-		DialTimeout: rootConfig.Rtorrent.Timeout,
-		Insecure:    rootConfig.Rtorrent.Insecure,
-		Password:    rootConfig.Rtorrent.Password,
-		Username:    rootConfig.Rtorrent.Username,
-	}
-	rt := http.NewRoundTripper(*hcOpts)
-
 	// Setup rtorrent client
 	klog.V(1).Info("creating rTorrent client")
-	c, err := rtorrent.New(rootConfig.Rtorrent.Addr, rt)
+	c, err := newRtorrentClient(rootConfig)
 	if err != nil {
 		return fmt.Errorf("cannot create rTorrent client: %w", err)
 	}
@@ -290,6 +281,17 @@ func RunRoot(cmd *cobra.Command, args []string) error {
 
 	klog.Info("rTorrent exporter shutdown successfully")
 	return nil
+}
+
+// newRtorrentClient sets up a client that talks XML-RPC to rTorrent over HTTP
+func newRtorrentClient(cfg *config.Config) (rtorrent.Client, error) {
+	rt := http.NewRoundTripper(http.ClientOpts{
+		DialTimeout: cfg.Rtorrent.Timeout,
+		Insecure:    cfg.Rtorrent.Insecure,
+		Password:    cfg.Rtorrent.Password,
+		Username:    cfg.Rtorrent.Username,
+	})
+	return rtorrent.NewWithTimeout(cfg.Rtorrent.Addr, rt, cfg.Rtorrent.Timeout)
 }
 
 // startupSummary is the one line we log with the effective configuration

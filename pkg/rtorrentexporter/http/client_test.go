@@ -1,6 +1,8 @@
 package http
 
 import (
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -56,5 +58,36 @@ func TestNewRoundTripper(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = resp.Body.Close() })
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	t.Run("closes idle connections through http.Client", func(t *testing.T) {
+		t.Parallel()
+		closed := make(chan struct{}, 1)
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			if state == http.StateClosed {
+				closed <- struct{}{}
+			}
+		}
+		srv.Start()
+		t.Cleanup(srv.Close)
+
+		client := &http.Client{Transport: NewRoundTripper(ClientOpts{DialTimeout: time.Second})}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		_, err = io.Copy(io.Discard, resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+
+		client.CloseIdleConnections()
+		select {
+		case <-closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the idle connection was left open")
+		}
 	})
 }

@@ -3,10 +3,12 @@ package cmd
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/rpc"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -259,4 +261,58 @@ func TestNewRtorrentClientTimeout(t *testing.T) {
 			assert.Less(t, time.Since(start), 3*tt.timeout)
 		})
 	}
+}
+
+func TestPreWarmCaches(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cancelling interrupts a hung request", func(t *testing.T) {
+		t.Parallel()
+		cfg := validTestConfig()
+		addr, started := newStallingServer(t, time.Minute)
+		cfg.Rtorrent.Addr = addr
+		cfg.Rtorrent.Timeout = time.Minute
+		c, err := newRtorrentClient(cfg)
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- preWarmCaches(ctx, c, func() error {
+				_, err := c.DownloadRate()
+				return err
+			})
+		}()
+		<-started
+		cancel()
+
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, rpc.ErrShutdown)
+		case <-time.After(2 * time.Second):
+			t.Fatal("pre-warming ignored the cancellation")
+		}
+	})
+
+	t.Run("cancelling afterwards leaves the client open", func(t *testing.T) {
+		t.Parallel()
+		cfg := validTestConfig()
+		cfg.Rtorrent.Addr, _ = newStallingServer(t, 0)
+		c, err := newRtorrentClient(cfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+
+		ctx, cancel := context.WithCancel(t.Context())
+		require.NoError(t, preWarmCaches(ctx, c, func() error { return nil }))
+		cancel()
+		_, err = c.DownloadRate()
+		require.NoError(t, err)
+	})
+
+	t.Run("passes on failures", func(t *testing.T) {
+		t.Parallel()
+		errWarm := errors.New("warming failed")
+		require.ErrorIs(t, preWarmCaches(t.Context(), io.NopCloser(nil), func() error { return errWarm }), errWarm)
+	})
 }

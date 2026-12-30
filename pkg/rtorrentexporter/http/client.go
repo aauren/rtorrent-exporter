@@ -68,3 +68,8 @@ func (rt *authRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 
 	return rt.Transport.RoundTrip(req)
 }
+
+// CloseIdleConnections is what http.Client looks for on its transport, without it closing the rTorrent client leaves connections open
+func (rt *authRoundTripper) CloseIdleConnections() {
+	rt.Transport.CloseIdleConnections()
+}

@@ -28,6 +28,25 @@ type MetricHandlerOpts struct {
 	MetricsUser    string
 	// Gatherer is what the metrics endpoint serves, falling back to the default registry when nil
 	Gatherer prometheus.Gatherer
+	// ScrapeCollector is optional, and adds a collector that only lives as long as the scrape's context
+	ScrapeCollector func(ctx context.Context) prometheus.Collector
+}
+
+// metricsHandler serves the gatherer, along with a new ScrapeCollector for each request so that we stop working on a scrape once
+// whoever asked for it has given up
+func metricsHandler(gatherer prometheus.Gatherer, scrapeCollector func(context.Context) prometheus.Collector) http.Handler {
+	if scrapeCollector == nil {
+		return promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{})
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reg := prometheus.NewRegistry()
+		if err := reg.Register(scrapeCollector(r.Context())); err != nil {
+			klog.Errorf("failed to register the collector for a scrape: %v", err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+		promhttp.HandlerFor(prometheus.Gatherers{gatherer, reg}, promhttp.HandlerOpts{}).ServeHTTP(w, r)
+	})
 }
 
 func basicAuth(next http.Handler, user, pass string) http.Handler {
@@ -56,7 +75,7 @@ func NewMetricHandler(opts MetricHandlerOpts) *MetricHandler {
 	}
 
 	// Scraping is a read, so we register GET (which also covers HEAD) and let the mux answer anything else with a 405
-	mux.Handle("GET "+opts.MetricsPath, promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{}))
+	mux.Handle("GET "+opts.MetricsPath, metricsHandler(gatherer, opts.ScrapeCollector))
 	// Skip the redirect when metrics are already served from the root, because registering both on the same mux would panic
 	if opts.MetricsPath != "/" {
 		mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {

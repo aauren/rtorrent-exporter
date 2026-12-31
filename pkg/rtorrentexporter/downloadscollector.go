@@ -1,6 +1,7 @@
 package rtorrentexporter
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -20,37 +21,37 @@ var (
 )
 
 // A DownloadsSource retrieves downloads information from rTorrent. *rtorrent.DownloadService
-// implements it. A source may also have ViewSizes(views ...string) ([]int, error), which returns
-// one size per view in the order given, and ViewSize(view string) (int, error). We try ViewSizes
+// implements it. A source may also have ViewSizes(ctx, views ...string) ([]int, error), which returns
+// one size per view in the order given, and ViewSize(ctx, view string) (int, error). We try ViewSizes
 // first, then ViewSize, because they're cheaper than counting the lists, which we fall back to
 // when rTorrent doesn't support those or refuses them.
 type DownloadsSource interface {
-	All() ([]string, error)
-	Started() ([]string, error)
-	Stopped() ([]string, error)
-	Complete() ([]string, error)
-	Incomplete() ([]string, error)
-	Hashing() ([]string, error)
-	Seeding() ([]string, error)
-	Leeching() ([]string, error)
-	Active() ([]string, error)
-	DownloadWithDetails([]string) ([][]any, error)
+	All(ctx context.Context) ([]string, error)
+	Started(ctx context.Context) ([]string, error)
+	Stopped(ctx context.Context) ([]string, error)
+	Complete(ctx context.Context) ([]string, error)
+	Incomplete(ctx context.Context) ([]string, error)
+	Hashing(ctx context.Context) ([]string, error)
+	Seeding(ctx context.Context) ([]string, error)
+	Leeching(ctx context.Context) ([]string, error)
+	Active(ctx context.Context) ([]string, error)
+	DownloadWithDetails(ctx context.Context, commands []string) ([][]any, error)
 
-	BaseFilename(infoHash string) (string, error)
-	DownloadRate(infoHash string) (int, error)
-	DownloadTotal(infoHash string) (int, error)
-	UploadRate(infoHash string) (int, error)
-	UploadTotal(infoHash string) (int, error)
+	BaseFilename(ctx context.Context, infoHash string) (string, error)
+	DownloadRate(ctx context.Context, infoHash string) (int, error)
+	DownloadTotal(ctx context.Context, infoHash string) (int, error)
+	UploadRate(ctx context.Context, infoHash string) (int, error)
+	UploadTotal(ctx context.Context, infoHash string) (int, error)
 }
 
 // viewSizer is an optional method that a DownloadsSource may also have
 type viewSizer interface {
-	ViewSize(view string) (int, error)
+	ViewSize(ctx context.Context, view string) (int, error)
 }
 
 // batchedViewSizer is an optional method that gets the size of every view in one request
 type batchedViewSizer interface {
-	ViewSizes(views ...string) ([]int, error)
+	ViewSizes(ctx context.Context, views ...string) ([]int, error)
 }
 
 // A DownloadsCollector is a Prometheus collector for metrics regarding rTorrent
@@ -340,16 +341,16 @@ func NewDownloadsCollector(ds DownloadsSource, collectorOpts CollectorOpts) *Dow
 
 // collect begins a metrics collection task for all metrics related to rTorrent
 // downloads.
-func (c *DownloadsCollector) collect(ch chan<- prometheus.Metric) (*prometheus.Desc, error) {
+func (c *DownloadsCollector) collect(ctx context.Context, ch chan<- prometheus.Metric) (*prometheus.Desc, error) {
 	started := time.Now()
 	klog.V(1).Info("Collecting downloads metrics")
-	if desc, err := c.collectDownloadCounts(ch); err != nil {
+	if desc, err := c.collectDownloadCounts(ctx, ch); err != nil {
 		return desc, err
 	}
 
 	if c.collectOpts.DownloadDetails {
 		klog.V(1).Info("Collecting download details metrics")
-		if desc, err := c.collectDownloadDetails(ch); err != nil {
+		if desc, err := c.collectDownloadDetails(ctx, ch); err != nil {
 			return desc, err
 		}
 	}
@@ -382,11 +383,11 @@ func (c *DownloadsCollector) collectTrackerCacheStats(ch chan<- prometheus.Metri
 type downloadView struct {
 	desc *prometheus.Desc
 	name string
-	list func() ([]string, error)
+	list func(context.Context) ([]string, error)
 }
 
 // collectDownloadCounts collects metrics which track number of downloads in various possible states.
-func (c *DownloadsCollector) collectDownloadCounts(ch chan<- prometheus.Metric) (*prometheus.Desc, error) {
+func (c *DownloadsCollector) collectDownloadCounts(ctx context.Context, ch chan<- prometheus.Metric) (*prometheus.Desc, error) {
 	views := []downloadView{
 		{c.Downloads, viewDefault, c.ds.All},
 		{c.DownloadsStarted, viewStarted, c.ds.Started},
@@ -401,7 +402,7 @@ func (c *DownloadsCollector) collectDownloadCounts(ch chan<- prometheus.Metric) 
 
 	// We gather every count before emitting any of them so that a failure part way through doesn't leave the scrape holding a
 	// half-populated set
-	counts, desc, err := c.countDownloads(views)
+	counts, desc, err := c.countDownloads(ctx, views)
 	if err != nil {
 		return desc, err
 	}
@@ -415,9 +416,9 @@ func (c *DownloadsCollector) collectDownloadCounts(ch chan<- prometheus.Metric) 
 
 // countDownloads returns one count per view, using the cheapest way that rTorrent allows. On an error, it also returns the desc of
 // the view that failed, or Downloads if it was the whole batch.
-func (c *DownloadsCollector) countDownloads(views []downloadView) ([]int, *prometheus.Desc, error) {
+func (c *DownloadsCollector) countDownloads(ctx context.Context, views []downloadView) ([]int, *prometheus.Desc, error) {
 	if bs, ok := c.ds.(batchedViewSizer); ok && !c.batchUnavailable.Load() {
-		counts, err := countFromBatch(bs, views)
+		counts, err := countFromBatch(ctx, bs, views)
 		if err == nil {
 			return counts, nil, nil
 		}
@@ -428,14 +429,14 @@ func (c *DownloadsCollector) countDownloads(views []downloadView) ([]int, *prome
 	}
 
 	if vs, ok := c.ds.(viewSizer); ok && !c.viewSizeUnavailable.Load() {
-		counts, desc, err := countFromViewSizes(vs, views)
+		counts, desc, err := countFromViewSizes(ctx, vs, views)
 		if !isMethodUnavailable(err) {
 			return counts, desc, err
 		}
 		c.giveUpOnViewSize(err)
 	}
 
-	return countFromLists(views)
+	return countFromLists(ctx, views)
 }
 
 // isMethodUnavailable tells us whether to give up on a method. Any other error may well be temporary, so we surface those instead.
@@ -444,13 +445,13 @@ func isMethodUnavailable(err error) bool {
 }
 
 // countFromBatch asks rTorrent for the sizes of all the views at once
-func countFromBatch(bs batchedViewSizer, views []downloadView) ([]int, error) {
+func countFromBatch(ctx context.Context, bs batchedViewSizer, views []downloadView) ([]int, error) {
 	names := make([]string, len(views))
 	for i, v := range views {
 		names[i] = v.name
 	}
 
-	counts, err := bs.ViewSizes(names...)
+	counts, err := bs.ViewSizes(ctx, names...)
 	if err != nil {
 		return nil, err
 	}
@@ -462,10 +463,10 @@ func countFromBatch(bs batchedViewSizer, views []downloadView) ([]int, error) {
 }
 
 // countFromViewSizes asks rTorrent for the size of each view
-func countFromViewSizes(vs viewSizer, views []downloadView) ([]int, *prometheus.Desc, error) {
+func countFromViewSizes(ctx context.Context, vs viewSizer, views []downloadView) ([]int, *prometheus.Desc, error) {
 	counts := make([]int, len(views))
 	for i, v := range views {
-		size, err := vs.ViewSize(v.name)
+		size, err := vs.ViewSize(ctx, v.name)
 		if err != nil {
 			return nil, v.desc, err
 		}
@@ -475,10 +476,10 @@ func countFromViewSizes(vs viewSizer, views []downloadView) ([]int, *prometheus.
 }
 
 // countFromLists fetches the hashes of every download in each view just to count them
-func countFromLists(views []downloadView) ([]int, *prometheus.Desc, error) {
+func countFromLists(ctx context.Context, views []downloadView) ([]int, *prometheus.Desc, error) {
 	counts := make([]int, len(views))
 	for i, v := range views {
-		entries, err := v.list()
+		entries, err := v.list(ctx)
 		if err != nil {
 			return nil, v.desc, err
 		}
@@ -516,10 +517,10 @@ func (c *DownloadsCollector) giveUpOnViewSize(err error) {
 }
 
 // collectDownloadDetails collects information about active downloads, which are uploading and/or downloading data.
-func (c *DownloadsCollector) collectDownloadDetails(ch chan<- prometheus.Metric) (*prometheus.Desc, error) {
+func (c *DownloadsCollector) collectDownloadDetails(ctx context.Context, ch chan<- prometheus.Metric) (*prometheus.Desc, error) {
 	cmds := c.getDownloadDetailCommands()
 
-	all, err := c.ds.DownloadWithDetails(cmds)
+	all, err := c.ds.DownloadWithDetails(ctx, cmds)
 	if err != nil {
 		// Report under a desc this path owns, the counts path has already emitted DownloadsActive by now
 		return c.DownloadRateBytes, err
@@ -672,14 +673,14 @@ func (c *DownloadsCollector) getDownloadDetailCommands() []string {
 }
 
 // PreWarmCache pre-warms the tracker cache using the hashes of the current downloads.
-func (c *DownloadsCollector) PreWarmCache() error {
+func (c *DownloadsCollector) PreWarmCache(ctx context.Context) error {
 	// If we're not configured for collecting tracker information, then turn this warming step into a noop
 	if !c.collectOpts.CollectTrackerInfo {
 		return nil
 	}
 
 	// Find all of the hashes for the current downloads
-	allDownHashes, err := c.ds.DownloadWithDetails(hashOnlyCommand)
+	allDownHashes, err := c.ds.DownloadWithDetails(ctx, hashOnlyCommand)
 	if err != nil {
 		return fmt.Errorf("encountered error getting download hashes: %w", err)
 	}
@@ -747,7 +748,12 @@ func (c *DownloadsCollector) Describe(ch chan<- *prometheus.Desc) {
 // Collect sends the metric values for each metric pertaining to the rTorrent
 // downloads to the provided prometheus Metric channel.
 func (c *DownloadsCollector) Collect(ch chan<- prometheus.Metric) {
-	if desc, err := c.collect(ch); err != nil {
+	c.CollectWithContext(context.Background(), ch)
+}
+
+// CollectWithContext does the same as Collect, but stops waiting on rTorrent once ctx is done.
+func (c *DownloadsCollector) CollectWithContext(ctx context.Context, ch chan<- prometheus.Metric) {
+	if desc, err := c.collect(ctx, ch); err != nil {
 		klog.Errorf("[ERROR] failed collecting download metric %v: %v", desc, err)
 		ch <- prometheus.NewInvalidMetric(desc, err)
 		return

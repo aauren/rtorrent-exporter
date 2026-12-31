@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	nethttp "net/http"
 	"net/http/pprof"
 	"os"
@@ -240,7 +239,7 @@ func RunRoot(cmd *cobra.Command, args []string) error {
 	}
 	rte := rtorrentexporter.New(c, colOpts)
 	klog.Info("pre-warming any caches for rTorrent exporter that may exist")
-	if err := preWarmCaches(primaryCtx, c, rte.PreWarmCaches); err != nil {
+	if err := rte.PreWarmCaches(primaryCtx); err != nil {
 		if primaryCtx.Err() != nil {
 			klog.Infof("asked to stop while pre-warming caches, shutting down: %v", err)
 			return nil
@@ -248,8 +247,6 @@ func RunRoot(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to pre-warm caches successfully: %w", err)
 	}
 	klog.Info("pre-warming caches for rTorrent exporter complete")
-	// Registered before the listener exists, so the very first scrape already sees rtorrent metrics
-	prometheus.MustRegister(rte)
 	klog.Info("rTorrent exporter metrics setup complete")
 
 	// Setup HTTP server for metrics and run it
@@ -260,6 +257,8 @@ func RunRoot(cmd *cobra.Command, args []string) error {
 		MetricsTimeout: rootConfig.Telemetry.Timeout,
 		MetricsUser:    rootConfig.Telemetry.Username,
 		Gatherer:       prometheus.DefaultGatherer,
+		// We build this per scrape instead of registering it, so that rTorrent isn't kept busy for a scrape that's been abandoned
+		ScrapeCollector: rte.WithContext,
 	}
 	mh := http.NewMetricHandler(mhOpts)
 	klog.Info("starting HTTP server for metrics")
@@ -296,14 +295,6 @@ func newRtorrentClient(cfg *config.Config) (rtorrent.Client, error) {
 		Username:    cfg.Rtorrent.Username,
 	})
 	return rtorrent.NewWithTimeout(cfg.Rtorrent.Addr, rt, cfg.Rtorrent.Timeout)
-}
-
-// preWarmCaches closes c if ctx is cancelled while warm is running, because warm can't be interrupted any other way. After that we leave c
-// open so that scrapes which are still in flight at shutdown get to finish.
-func preWarmCaches(ctx context.Context, c io.Closer, warm func() error) error {
-	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
-	defer stop()
-	return warm()
 }
 
 // startupSummary is the one line we log with the effective configuration

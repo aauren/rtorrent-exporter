@@ -280,14 +280,14 @@ func BenchmarkDownloadsCollector_Collect(b *testing.B) {
 				}()
 
 				// The first scrape renders every reply, so we keep it out of the measurements
-				_, err := collector.collect(ch)
+				_, err := collector.collect(b.Context(), ch)
 				require.NoError(b, err)
 				f.requests.Store(0)
 				f.responseBytes.Store(0)
 
 				b.ReportAllocs()
 				for b.Loop() {
-					if _, err := collector.collect(ch); err != nil {
+					if _, err := collector.collect(b.Context(), ch); err != nil {
 						b.Fatal(err)
 					}
 				}

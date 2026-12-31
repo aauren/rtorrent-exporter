@@ -506,10 +506,10 @@ func (c *DownloadsCollector) giveUpOnViewSize(err error) {
 
 	if errors.Is(err, rtorrent.ErrMethodRefused) {
 		klog.Infof("rTorrent refused view.size on this connection, so we're counting downloads from the full lists, which is slower. "+
-			"This usually means that the address goes through ruTorrent. To avoid it, point the exporter at a web server location that "+
-			"passes straight to rTorrent's SCGI socket, and restrict who can reach that location because it allows running commands as "+
-			"rTorrent's user. rTorrent v0.16.10 and v0.16.11 can also refuse a connection by mistake, which upgrading rTorrent fixes. "+
-			"Restart the exporter after either change. The error was: %v", err)
+			"This usually means that the address goes through ruTorrent. To avoid it, point the exporter straight at rTorrent's SCGI socket "+
+			"with an scgi:// address, or at a web server location that passes to it, and restrict who can reach either one because they "+
+			"allow running commands as rTorrent's user. rTorrent v0.16.10 and v0.16.11 can also refuse a connection by mistake, which "+
+			"upgrading rTorrent fixes. Restart the exporter after either change. The error was: %v", err)
 		return
 	}
 	klog.Infof("view.size isn't available from this rTorrent, so we're counting downloads from the full lists until the exporter "+

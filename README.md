@@ -12,6 +12,7 @@ pioneering this package and putting effort into getting it off the ground.
 Specific additions made by this fork:
 
 * Support self-signed (non-official) certificates
+* Support talking straight to rTorrent over SCGI, without a web server in between
 * Allow setting timeouts on all HTTP / XMLRPC calls
 * Allow disabling high-cardinality metrics (`--rtorrent.downloads.collect.details`)
 * Reports torrents with errors via `rtorrent_downloads_error` gauge
@@ -50,7 +51,7 @@ Flags:
       --log_file_max_size uint                              Defines the maximum size a log file can grow to (no effect when -logtostderr=true). Unit is megabytes. If the value is 0, the maximum file size is unlimited. (default 1800)
       --logtostderr                                         log to standard error instead of files (default true)
       --one_output                                          If true, only write logs to their native severity level (vs also writing to each lower severity level; no effect when -logtostderr=true)
-      --rtorrent.addr string                                address of rTorrent XML-RPC server
+      --rtorrent.addr string                                address of rTorrent XML-RPC server, either http(s)://, scgi://<host>:<port>, or scgi:///<path-to-socket>
       --rtorrent.downloads.collect.details                  [optional] collect rate and total bytes for each torrent (greatly increases metric cardinality) (default true)
       --rtorrent.downloads.collect.messages                 [optional] collect messages for each torrent (greatly increases metric cardinality) (default true)
       --rtorrent.insecure                                   [optional] allow using XML-RPC with a non-CA signed certificat (defaults: false)
@@ -96,6 +97,27 @@ More complete example where username / password are specified along with insecur
 ./rtorrent-exporter --rtorrent.addr "https://127.0.0.1/RPC2" --rtorrent.username "<your-user-here>" --rtorrent.password "<pass-here>" \
 --rtorrent.insecure=true --rtorrent.trackers.cache.max-parallel-requests 10 -v 1
 ```
+
+Connecting Over SCGI
+--------------------
+
+If the exporter can reach rTorrent's SCGI socket, you don't need a web server in between. Use whichever address matches your rTorrent
+config:
+
+```sh
+# network.scgi.open_port = 127.0.0.1:5000
+./rtorrent-exporter --rtorrent.addr scgi://127.0.0.1:5000
+
+# network.scgi.open_local = /run/rtorrent/rpc.sock (note the three slashes)
+./rtorrent-exporter --rtorrent.addr scgi:///run/rtorrent/rpc.sock
+```
+
+SCGI doesn't have encryption or authentication, so `rtorrent.insecure` does nothing here, and the exporter won't start if `rtorrent.username`
+and `rtorrent.password` are set. **Anyone who can reach the socket can run commands as rTorrent's user**, so be sure to only listen on
+`127.0.0.1`, or better yet use a unix socket with tight permissions.
+
+If you run the exporter in Docker, `127.0.0.1` is the container itself, so you'll want to either mount the unix socket into the container
+(and run it as a user that's allowed to use the socket), or use `--network host`.
 
 Config File
 -----------
@@ -204,7 +226,8 @@ lists instead. The counts are still right, they're only slower to get. A refusal
 which marks its connections as untrusted, and rTorrent v0.16.9 or later won't run `view.size` on those. rTorrent v0.16.10 and v0.16.11 can
 also refuse a connection by mistake, which upgrading to v0.16.12 or later fixes.
 
-To avoid going through ruTorrent, give the exporter its own location that passes straight to rTorrent's SCGI socket. **Anyone who can reach
+To avoid going through ruTorrent, connect the exporter to rTorrent's SCGI socket directly, see [Connecting Over SCGI](#connecting-over-scgi).
+If it can't reach the socket, give it its own web server location that passes straight to it instead. **Anyone who can reach
 that location can run commands as rTorrent's user**, so be sure to require both the exporter's address and a login, something like the
 following for nginx:
 

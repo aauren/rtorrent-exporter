@@ -92,7 +92,8 @@ func init() {
 	_ = viper.BindPFlag("telemetry.enable-pprof", rootCmd.Flags().Lookup("telemetry.enable-pprof"))
 
 	// Setup rTorrent client connection flags
-	rootCmd.Flags().StringVar(&rootConfig.Rtorrent.Addr, "rtorrent.addr", "", "address of rTorrent XML-RPC server")
+	rootCmd.Flags().StringVar(&rootConfig.Rtorrent.Addr, "rtorrent.addr", "",
+		"address of rTorrent XML-RPC server, either http(s)://, scgi://<host>:<port>, or scgi:///<path-to-socket>")
 	_ = viper.BindPFlag("rtorrent.addr", rootCmd.Flags().Lookup("rtorrent.addr"))
 	rootCmd.Flags().StringVar(&rootConfig.Rtorrent.Username, "rtorrent.username", "",
 		"[optional] username used for HTTP Basic authentication with rTorrent XML-RPC server")
@@ -286,17 +287,6 @@ func RunRoot(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// newRtorrentClient sets up a client that talks XML-RPC to rTorrent over HTTP
-func newRtorrentClient(cfg *config.Config) (rtorrent.Client, error) {
-	rt := http.NewRoundTripper(http.ClientOpts{
-		DialTimeout: cfg.Rtorrent.Timeout,
-		Insecure:    cfg.Rtorrent.Insecure,
-		Password:    cfg.Rtorrent.Password,
-		Username:    cfg.Rtorrent.Username,
-	})
-	return rtorrent.NewWithTimeout(cfg.Rtorrent.Addr, rt, cfg.Rtorrent.Timeout)
-}
-
 // startupSummary is the one line we log with the effective configuration
 func startupSummary(cfg *config.Config) string {
 	authEnabled := cfg.Rtorrent.Username != "" && cfg.Rtorrent.Password != ""
@@ -376,6 +366,10 @@ func validateConfig(cfg *config.Config) error {
 	if rtorrentUserSet != rtorrentPassSet {
 		return errors.New("rTorrent basic authentication requires both '--rtorrent.username' and '--rtorrent.password' to be set " +
 			"(or neither)")
+	}
+
+	if rtorrentUserSet && isSCGIAddr(cfg.Rtorrent.Addr) {
+		return errors.New("SCGI doesn't support authentication, please remove '--rtorrent.username' and '--rtorrent.password'")
 	}
 
 	if cfg.Rtorrent.Trackers.Enabled && !cfg.Rtorrent.Downloads.Collect.Details {

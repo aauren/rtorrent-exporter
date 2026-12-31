@@ -3,6 +3,7 @@
 package rtorrentexporter
 
 import (
+	"context"
 	"fmt"
 	"sync"
 
@@ -18,8 +19,10 @@ const (
 // CachingCollector is a prometheus.Collector that may be sitting in front of a cache which wants filling before the first scrape arrives.
 type CachingCollector interface {
 	prometheus.Collector
+	// CollectWithContext is Collect with a way to stop early, because prometheus.Collector doesn't have one.
+	CollectWithContext(ctx context.Context, ch chan<- prometheus.Metric)
 	// PreWarmCache pre-warms the cache for the collector. If a collector does not have a cache to pre-warm it is expected to be a no-op.
-	PreWarmCache() error
+	PreWarmCache(ctx context.Context) error
 }
 
 // An Exporter is a Prometheus exporter for rTorrent metrics.
@@ -58,18 +61,40 @@ func (c *Exporter) Describe(ch chan<- *prometheus.Desc) {
 // prometheus. Collect could be called several times concurrently
 // and thus its run is protected by a single mutex.
 func (c *Exporter) Collect(ch chan<- prometheus.Metric) {
+	c.collect(context.Background(), ch)
+}
+
+func (c *Exporter) collect(ctx context.Context, ch chan<- prometheus.Metric) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	for _, cc := range c.collectors {
-		cc.Collect(ch)
+		cc.CollectWithContext(ctx, ch)
 	}
 }
 
+// WithContext returns a collector for a single scrape, which stops waiting on rTorrent once ctx is done.
+func (c *Exporter) WithContext(ctx context.Context) prometheus.Collector {
+	return &scrape{exporter: c, ctx: ctx}
+}
+
+type scrape struct {
+	exporter *Exporter
+	ctx      context.Context // Collect doesn't take a context, so we have to carry it there
+}
+
+func (s *scrape) Describe(ch chan<- *prometheus.Desc) {
+	s.exporter.Describe(ch)
+}
+
+func (s *scrape) Collect(ch chan<- prometheus.Metric) {
+	s.exporter.collect(s.ctx, ch)
+}
+
 // PreWarmCaches pre-warms caches for all collectors that have them.
-func (c *Exporter) PreWarmCaches() error {
+func (c *Exporter) PreWarmCaches(ctx context.Context) error {
 	for _, cc := range c.collectors {
-		if err := cc.PreWarmCache(); err != nil {
+		if err := cc.PreWarmCache(ctx); err != nil {
 			return fmt.Errorf("pre-warming cache for collector %T: %w", cc, err)
 		}
 	}

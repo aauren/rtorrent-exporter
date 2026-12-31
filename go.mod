@@ -3,7 +3,7 @@ module github.com/aauren/rtorrent-exporter
 go 1.27.5
 
 require (
-	github.com/aauren/rtorrent v0.8.1-0.20261231010421-aadb35581442
+	github.com/aauren/rtorrent v0.9.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/viper v1.21.0

@@ -2,6 +2,7 @@ package rtorrentexporter
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -32,77 +33,77 @@ type MockDownloadsSource struct {
 	mock.Mock
 }
 
-func (m *MockDownloadsSource) All() ([]string, error) {
+func (m *MockDownloadsSource) All(context.Context) ([]string, error) {
 	args := m.Called()
 	return args.Get(0).([]string), args.Error(1)
 }
 
-func (m *MockDownloadsSource) Started() ([]string, error) {
+func (m *MockDownloadsSource) Started(context.Context) ([]string, error) {
 	args := m.Called()
 	return args.Get(0).([]string), args.Error(1)
 }
 
-func (m *MockDownloadsSource) Stopped() ([]string, error) {
+func (m *MockDownloadsSource) Stopped(context.Context) ([]string, error) {
 	args := m.Called()
 	return args.Get(0).([]string), args.Error(1)
 }
 
-func (m *MockDownloadsSource) Complete() ([]string, error) {
+func (m *MockDownloadsSource) Complete(context.Context) ([]string, error) {
 	args := m.Called()
 	return args.Get(0).([]string), args.Error(1)
 }
 
-func (m *MockDownloadsSource) Incomplete() ([]string, error) {
+func (m *MockDownloadsSource) Incomplete(context.Context) ([]string, error) {
 	args := m.Called()
 	return args.Get(0).([]string), args.Error(1)
 }
 
-func (m *MockDownloadsSource) Hashing() ([]string, error) {
+func (m *MockDownloadsSource) Hashing(context.Context) ([]string, error) {
 	args := m.Called()
 	return args.Get(0).([]string), args.Error(1)
 }
 
-func (m *MockDownloadsSource) Seeding() ([]string, error) {
+func (m *MockDownloadsSource) Seeding(context.Context) ([]string, error) {
 	args := m.Called()
 	return args.Get(0).([]string), args.Error(1)
 }
 
-func (m *MockDownloadsSource) Leeching() ([]string, error) {
+func (m *MockDownloadsSource) Leeching(context.Context) ([]string, error) {
 	args := m.Called()
 	return args.Get(0).([]string), args.Error(1)
 }
 
-func (m *MockDownloadsSource) Active() ([]string, error) {
+func (m *MockDownloadsSource) Active(context.Context) ([]string, error) {
 	args := m.Called()
 	return args.Get(0).([]string), args.Error(1)
 }
 
-func (m *MockDownloadsSource) BaseFilename(hash string) (string, error) {
+func (m *MockDownloadsSource) BaseFilename(_ context.Context, hash string) (string, error) {
 	args := m.Called(hash)
 	return args.String(0), args.Error(1)
 }
 
-func (m *MockDownloadsSource) DownloadRate(hash string) (int, error) {
+func (m *MockDownloadsSource) DownloadRate(_ context.Context, hash string) (int, error) {
 	args := m.Called(hash)
 	return args.Get(0).(int), args.Error(1)
 }
 
-func (m *MockDownloadsSource) DownloadTotal(hash string) (int, error) {
+func (m *MockDownloadsSource) DownloadTotal(_ context.Context, hash string) (int, error) {
 	args := m.Called(hash)
 	return args.Get(0).(int), args.Error(1)
 }
 
-func (m *MockDownloadsSource) UploadRate(hash string) (int, error) {
+func (m *MockDownloadsSource) UploadRate(_ context.Context, hash string) (int, error) {
 	args := m.Called(hash)
 	return args.Get(0).(int), args.Error(1)
 }
 
-func (m *MockDownloadsSource) UploadTotal(hash string) (int, error) {
+func (m *MockDownloadsSource) UploadTotal(_ context.Context, hash string) (int, error) {
 	args := m.Called(hash)
 	return args.Get(0).(int), args.Error(1)
 }
 
-func (m *MockDownloadsSource) DownloadWithDetails(cmds []string) ([][]any, error) {
+func (m *MockDownloadsSource) DownloadWithDetails(_ context.Context, cmds []string) ([][]any, error) {
 	args := m.Called(cmds)
 	return args.Get(0).([][]any), args.Error(1)
 }
@@ -135,7 +136,7 @@ func TestDownloadsCollector_collectDownloadCounts(t *testing.T) {
 
 	go func() {
 		defer close(ch)
-		desc, err := collector.collectDownloadCounts(ch)
+		desc, err := collector.collectDownloadCounts(t.Context(), ch)
 		assert.Nil(t, desc)
 		assert.NoError(t, err)
 	}()
@@ -158,7 +159,7 @@ func TestDownloadsCollector_collectDownloadDetails(t *testing.T) {
 
 	go func() {
 		defer close(ch)
-		desc, err := collector.collectDownloadDetails(ch)
+		desc, err := collector.collectDownloadDetails(t.Context(), ch)
 		assert.Nil(t, desc)
 		assert.NoError(t, err)
 	}()
@@ -178,7 +179,7 @@ func TestDownloadsCollector_collectDownloadDetails_error(t *testing.T) {
 	collector := NewDownloadsCollector(ds, CollectorOpts{DownloadDetails: true})
 	ch := make(chan prometheus.Metric, 1)
 
-	desc, err := collector.collectDownloadDetails(ch)
+	desc, err := collector.collectDownloadDetails(t.Context(), ch)
 	require.ErrorIs(t, err, assert.AnError)
 	assert.Equal(t, collector.DownloadRateBytes, desc)
 }
@@ -338,7 +339,7 @@ type viewSizeSource struct {
 	*MockDownloadsSource
 }
 
-func (s viewSizeSource) ViewSize(view string) (int, error) {
+func (s viewSizeSource) ViewSize(_ context.Context, view string) (int, error) {
 	args := s.Called(view)
 	return args.Int(0), args.Error(1)
 }
@@ -348,7 +349,7 @@ type viewSizesSource struct {
 	viewSizeSource
 }
 
-func (s viewSizesSource) ViewSizes(views ...string) ([]int, error) {
+func (s viewSizesSource) ViewSizes(_ context.Context, views ...string) ([]int, error) {
 	args := s.Called(views)
 	return args.Get(0).([]int), args.Error(1)
 }
@@ -462,7 +463,7 @@ func TestDownloadsCollector_Collect_viewSizeFallback_concurrent(t *testing.T) {
 				wg.Go(func() {
 					// Nine counts and the scrape duration
 					ch := make(chan prometheus.Metric, 20)
-					_, err := collector.collect(ch)
+					_, err := collector.collect(t.Context(), ch)
 					assert.Len(t, ch, 10)
 					assert.NoError(t, err)
 				})
@@ -480,7 +481,7 @@ func TestDownloadsCollector_Collect_viewSizeFallback_concurrent(t *testing.T) {
 func TestDownloadsCollector_Collect_viewSizeError(t *testing.T) {
 	t.Parallel()
 	_, fixture := newFixtureSource(t, 1)
-	_, errFault := fixture.ViewSize("no-such-view")
+	_, errFault := fixture.ViewSize(t.Context(), "no-such-view")
 	tests := []struct {
 		name string
 		err  error
@@ -500,7 +501,7 @@ func TestDownloadsCollector_Collect_viewSizeError(t *testing.T) {
 			collector := NewDownloadsCollector(ds, CollectorOpts{})
 
 			ch := make(chan prometheus.Metric, 20)
-			desc, err := collector.collect(ch)
+			desc, err := collector.collect(t.Context(), ch)
 			require.ErrorIs(t, err, tt.err)
 			assert.Equal(t, collector.DownloadsSeeding, desc)
 			assert.Empty(t, ch)
@@ -515,7 +516,7 @@ func TestDownloadsCollector_Collect_viewSizeError(t *testing.T) {
 func TestDownloadsCollector_Collect_viewSizesError(t *testing.T) {
 	t.Parallel()
 	_, fixture := newFixtureSource(t, 1)
-	_, errFault := fixture.ViewSizes("no-such-view")
+	_, errFault := fixture.ViewSizes(t.Context(), "no-such-view")
 	require.Error(t, errFault)
 	tests := []struct {
 		name  string
@@ -539,7 +540,7 @@ func TestDownloadsCollector_Collect_viewSizesError(t *testing.T) {
 			collector := NewDownloadsCollector(ds, CollectorOpts{})
 
 			ch := make(chan prometheus.Metric, 20)
-			desc, err := collector.collect(ch)
+			desc, err := collector.collect(t.Context(), ch)
 			require.Error(t, err)
 			if tt.err != nil {
 				require.ErrorIs(t, err, tt.err)
@@ -565,7 +566,7 @@ func TestDownloadsCollector_Collect_listError(t *testing.T) {
 	collector := NewDownloadsCollector(ds, CollectorOpts{})
 
 	ch := make(chan prometheus.Metric, 20)
-	desc, err := collector.collect(ch)
+	desc, err := collector.collect(t.Context(), ch)
 	require.ErrorIs(t, err, assert.AnError)
 	assert.Equal(t, collector.DownloadsHashing, desc)
 	assert.Empty(t, ch)

@@ -1,5 +1,5 @@
-github.com/aauren/rtorrent v0.8.0 h1:FNlQhLrfi6DH4jnYctGoPHspdDEKBiJiAb2hkmPRI4A=
-github.com/aauren/rtorrent v0.8.0/go.mod h1:iOkZml+5pb7e1yGxZskYP5wmY5/xpKQawFba6M7eWmU=
+github.com/aauren/rtorrent v0.8.1-0.20261231010421-aadb35581442 h1:/ebUwx27P1am+OjJpV6XZus4F1hfjMmFnJIPDn65fsk=
+github.com/aauren/rtorrent v0.8.1-0.20261231010421-aadb35581442/go.mod h1:by0uKRg/IaXJpeb9jncCZTMhcrLAQIesE2PszAUP6pw=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
 github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
